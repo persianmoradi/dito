@@ -10,7 +10,6 @@ import {
   addPose, clearPose, copyPose, DAY_BREATH_PERIOD, heartPose, HOLD_AGE, makePose, SLEEP_BREATH_PERIOD, TRICK_DURATION, TRICK_EVENTS, trickPose, YAWN_DURATION, yawnPose,
 } from "./trickTimeline.ts";
 
-const RING_R = 0.33;
 const BEAR_SCALE = 0.78;
 const STATIC_TIME = 14; // frozen moment for reduced motion
 const EAR_TILT = 0.35;
@@ -22,8 +21,17 @@ const FLUFFS = 32;
 const FLUFF_LIFE = 1.3;
 const VIS = 2 * 13.7 * Math.tan(Math.PI / 12); // world height visible at z=0 (camera fov 30)
 const SEAT0 = 0.5 - 1.03 / VIS; // seat line (world y 0) as a screen v, camera at y 1.03
-const KB_SEAT = 0.58; // mobile keyboard open: the bear moves up into the visible strip
-const KB_SHRINK = 0.38;
+const CUT = 0.3 / BEAR_SCALE; // model units between the seat line (the cut) and the model origin
+const EAR_TOP = 3.3 + CUT; // ear tips above the cut, in model units
+const HEAD_Y = 1.92 + CUT; // head centre above the cut
+const KB_SHRINK = 0.3; // mobile keyboard open: the bear shrinks to 70%, ears fixed
+const SLIDE_RATE = 4.2; // exp-damp rate of the start slide (about 1.1 s to settle)
+const DESKTOP_UNIT = 0.219; // screen heights per model unit: ears-to-cut is ~75% of the viewport
+const DESKTOP_SEAT = -0.1; // the cut sits below the bottom edge: the frame ends around his belly, only a wisp of the cloud shows
+const MOBILE_UNIT = 0.1; // started: ~44% of the screen for the bear (top half)
+const MOBILE_SEAT = 0.5; // started: cut line near the middle of the screen
+const MOBILE_UNIT_PRE = 0.118; // pre-start he sits lower and bigger so the screen isn't half empty
+const MOBILE_SEAT_PRE = 0.34;
 const SLOW_FRAME = 0.018;
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const seg01 = (a: number, from: number, to: number) => Math.min(1, Math.max(0, (a - from) / (to - from)));
@@ -41,7 +49,7 @@ const makeSprite = () => {
   return new CanvasTexture(c);
 };
 
-export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
+export function Hero3D({ reducedMotion, started }: { reducedMotion: boolean; started: boolean }) {
   const { gl, camera, invalidate } = useThree();
   const root = useRef<Group>(null);
   const body = useRef<Group>(null);
@@ -61,14 +69,16 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
   const fx = useRef<Group>(null); // world-space effects (fluff, heart): never yaw with the bear
   const heartG = useRef<Group>(null);
   // layout the bear sits in (written every frame, read by pointer/boop handlers)
-  const screen = useRef({ aspect: 1, cx: 0.5, seat: SEAT0, scale: 1 });
+  const screen = useRef({ aspect: 1, cx: 0.5, seat: SEAT0, scale: 1, headV: 0.5 });
+  const startedRef = useRef(started);
+  startedRef.current = started;
   const pointer = useRef({ x: 0, y: 0, lastU: -1, lastV: -1, lastT: 0, touched: false, tu: 0.5, tv: 0.5, su: 0.5, sv: 0.5, has: false, pend: 0 });
   const look = useRef({ x: 0, y: 0, ex: 0, ey: 0 }); // head gaze and (faster) eye gaze
   // idle schedule + boop spring, all on our own clock
   const life = useRef({
     blinkAt: 2, dbl: false, twitchAt: 4, twitchSide: 0, lookAt: 6, lookEnd: 0, tx: 0, ty: 0, yawnAt: 25, yawnStart: -10,
     pokeAt: 14, pokePuffed: true, boopAt: -10, bph: 0, squash: { x: 0, v: 0 }, sink: { x: 0, v: 0 },
-    thinkW: 0, listenW: 0, thinkT: 0, thinkStart: -10, kbK: 0, wasThinking: false,
+    thinkW: 0, listenW: 0, thinkT: 0, thinkStart: -10, kbK: 0, stK: 0, wasThinking: false,
   });
   // trick playback: start time on our clock, next event, and the last applied pose (to ease out of it)
   const trick = useRef({ id: null as TrickId | null, start: 0, ev: 0, fadeStart: -10, last: makePose(), from: makePose() });
@@ -126,6 +136,7 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
       uScale: { value: 1 },
       uSink: { value: 0 },
       uSwell: { value: 1 },
+      uWisp: { value: 0 },
       uQ: { value: lite ? 0 : 1 },
       uAct: { value: 0 },
       uPart: { value: Array.from({ length: PART_SLOTS }, () => new Vector4()) },
@@ -139,9 +150,10 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
         fragmentShader: backdropFragment,
         depthTest: false,
         depthWrite: false,
-        uniforms: { ...shared, uRingR: { value: RING_R }, uLite: { value: lite ? 1 : 0 }, uPx: { value: 0.001 } },
+        transparent: true,
+        uniforms: shared,
       }),
-    [shared, lite],
+    [shared],
   );
   const lipMat = useMemo(
     () => new ShaderMaterial({ vertexShader: lipVertex, fragmentShader: lipFragment, depthTest: false, depthWrite: false, transparent: true, uniforms: shared }),
@@ -152,7 +164,7 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
     [],
   );
 
-  useEffect(() => invalidate(), [reducedMotion, invalidate]); // repaint the still pose when the setting flips
+  useEffect(() => invalidate(), [reducedMotion, started, invalidate]); // repaint the still pose when the setting flips or the bear moves over
   useEffect(
     () => () => {
       document.body.style.cursor = "";
@@ -260,7 +272,7 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
     const aim = (u: number, v: number) => {
       const p = pointer.current, sc = screen.current;
       p.x = Math.max(-1, Math.min(1, (u - sc.cx) * 2)); // relative to the bear, not the screen
-      p.y = Math.max(-1, Math.min(1, (v - sc.seat - 0.17) * 2));
+      p.y = Math.max(-1, Math.min(1, (v - sc.headV) * 2.2));
       p.tu = u;
       p.tv = v;
       if (!p.has) (p.su = u), (p.sv = v), (p.has = true);
@@ -354,22 +366,39 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
       }
     }
 
-    // ---- layout: centre column (desktop leaves the right for the talk UI), keyboard shrink + lift, mobile seat
+    // ---- layout: bust crop. Pre-start he is centred; started he slides right (desktop) so the dialogue column has the left.
+    // Mobile: bear in the top half, no slide. cx / unit / seat are damped, so the slide and the keyboard shrink are springs.
+    const mobile = cw <= 700;
+    const on = startedRef.current;
     L.kbK = anim ? L.kbK + ((md.kb ? 1 : 0) - L.kbK) * damp(5, dt) : md.kb ? 1 : 0;
+    L.stK = anim ? L.stK + ((on ? 1 : 0) - L.stK) * damp(SLIDE_RATE, dt) : on ? 1 : 0;
     const kb = L.kbK;
-    const cx = cw >= 1100 ? 0.4 : 0.5;
-    const seatBase = (SEAT0 + (0.4 - SEAT0) * Math.min(1, Math.max(0, (1 - aspect) / 0.3))) * (1 - kb) + KB_SEAT * kb;
-    const scale = Math.min(1, Math.max(0.62, aspect * 1.3)) * (1 - KB_SHRINK * kb);
+    const sl$ = L.stK;
+    let cx = 0.5;
+    let unit: number;
+    let seatBase: number;
+    if (mobile) {
+      unit = MOBILE_UNIT_PRE + (MOBILE_UNIT * 0.92 - MOBILE_UNIT_PRE) * sl$;
+      seatBase = MOBILE_SEAT_PRE + (MOBILE_SEAT + 0.03 - MOBILE_SEAT_PRE) * sl$;
+    } else {
+      cx = 0.5 + ((cw < 1100 ? 0.62 : 0.66) - 0.5) * sl$;
+      unit = Math.min(DESKTOP_UNIT, (Math.min(cx, 1 - cx) * cw * 0.96) / (1.6 * ch)); // his arms never leave the screen
+      seatBase = DESKTOP_SEAT;
+    }
+    seatBase += EAR_TOP * unit * KB_SHRINK * kb; // keyboard: shrink to 70%, ear tips stay put
+    unit *= 1 - KB_SHRINK * kb;
+    const sK = unit * VIS;
+    const scale = sK / BEAR_SCALE;
     const bobV = anim ? Math.sin(t * 1.43) * 0.003 * (1 - 0.5 * Math.min(1, acc.sleepy)) : 0; // cloud and bear float together
     const seat = seatBase + bobV;
     const offX = (cx - 0.5) * VIS * aspect;
     const offY = (seatBase - SEAT0) * VIS;
-    const sK = scale * BEAR_SCALE;
     const sc = screen.current;
     sc.aspect = aspect;
     sc.cx = cx;
     sc.seat = seat;
     sc.scale = scale;
+    sc.headV = seatBase + HEAD_Y * unit;
 
     // ---- head/mouth anchors for the DOM (speech bubble, zzz): only when the layout changed
     const an = anchors.current;
@@ -499,7 +528,7 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
     }
 
     // ---- gaze: the pointer, or an occasional look-around when it is idle; thinking glances toward the bubble
-    let tx = 0.24, ty = -0.18; // the still pose
+    let tx = on ? -0.22 : 0, ty = 0; // the still pose: forward, or toward the dialogue once started
     if (anim) {
       if (t >= L.lookAt) {
         L.tx = rand(-0.7, 0.7);
@@ -512,6 +541,9 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
       ty = p.touched ? p.y : sl > 0.5 ? 0 : L.ty;
       if (poke > 0.05 && !p.touched) (tx = 0.3), (ty = -0.5);
       if (thinking) (tx = 0.5), (ty = 0.3);
+      const reach = 1 - 0.4 * sl$; // reading: the head follows the cursor at 60%
+      tx *= reach;
+      ty *= reach;
       lk.x += (tx - lk.x) * damp(3.2, dt);
       lk.y += (ty - lk.y) * damp(3.2, dt);
       lk.ex += (tx - lk.ex) * damp(8.5, dt); // eyes lead the head
@@ -631,8 +663,7 @@ export function Hero3D({ reducedMotion }: { reducedMotion: boolean }) {
     u.uScale.value = scale;
     u.uSink.value = sink;
     u.uSwell.value = 1 + 0.3 * Math.min(1, acc.curl);
-    bgMat.uniforms.uRingR.value = RING_R * scale;
-    bgMat.uniforms.uPx.value = 1 / ch;
+    u.uWisp.value = mobile ? 1 : 0;
     figureMat.uniforms.uScale.value = sK;
     figureMat.uniforms.uCut.value = offY + bobV * VIS;
 

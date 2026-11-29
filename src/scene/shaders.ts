@@ -1,4 +1,4 @@
-// Colours are authored directly in display (sRGB) space; no colorspace chunk on purpose.
+// Colours are authored directly in display (sRGB) space; no colorspace chunk on purpose. The canvas is transparent: the warm backdrop is CSS.
 // Coordinates: v = screen height 0..1 (y up). "q" units are screen heights (x is scaled by aspect).
 
 export const PART_SLOTS = 6;
@@ -20,6 +20,7 @@ uniform float uShift;  // seat line minus its default: cloud banks follow it
 uniform float uScale;
 uniform float uSink;   // seat cloud top: + rises (sleep), - dents (landing)
 uniform float uSwell;
+uniform float uWisp;   // 1 on mobile: the cloud thins to a soft wisp at the crop line
 uniform float uQ;      // 1 full, 0 cheaper (mobile / slow GPU)
 uniform float uAct;    // 1 while any part/puff is alive
 uniform vec4 uPart[${PART_SLOTS}]; // qx, qy, t0, strength (negative = puff)
@@ -86,131 +87,30 @@ vec4 seatCloud(vec2 pc, vec4 F, float zoom, float drift) {
   dL -= hz;
   float e = (yc - pc.y) / hv; // > 0 below the middle
   float shade = clamp((d - dL) * 7.0 + 0.32 - e * 0.18, 0.0, 1.0);
-  vec3 col = mix(vec3(0.42, 0.227, 0.329), vec3(0.941, 0.627, 0.455), smoothstep(0.0, 0.5, shade));
-  col = mix(col, vec3(1.0, 0.8, 0.6), smoothstep(0.5, 1.0, shade));
-  col = mix(col, vec3(1.0, 0.604, 0.322), (1.0 - smoothstep(0.55, 0.85, d)) * smoothstep(-0.1, 0.5, e) * 0.75); // underside rim
+  vec3 col = mix(vec3(0.93, 0.78, 0.69), vec3(0.99, 0.91, 0.84), smoothstep(0.0, 0.5, shade));
+  col = mix(col, vec3(1.0, 0.985, 0.96), smoothstep(0.5, 1.0, shade));
+  col = mix(col, vec3(1.0, 0.84, 0.66), (1.0 - smoothstep(0.55, 0.85, d)) * smoothstep(-0.1, 0.5, e) * 0.5); // warm underside
   vec2 pq = vec2(pc0.x / (0.22 * s), pc0.y / (0.08 * s));
-  col += vec3(1.0, 0.604, 0.322) * exp(-dot(pq, pq)) * 0.2; // light pool from the bear
-  col = mix(col, vec3(1.0, 0.914, 0.812), clamp(-F.z * 2.5, 0.0, 0.6)); // puff
-  col += vec3(1.0, 0.7, 0.45) * F.w * 0.12;
-  float bot = smoothstep(0.35, 0.95, e); // the bottom melts into the bank behind it
-  col = mix(col, vec3(0.29, 0.165, 0.29), bot);
-  return vec4(col, smoothstep(0.42, 0.6, d) * (1.0 - bot));
+  col += vec3(1.0, 0.75, 0.5) * exp(-dot(pq, pq)) * 0.08; // light pool from the bear
+  col = mix(col, vec3(1.0, 0.97, 0.93), clamp(-F.z * 2.5, 0.0, 0.6)); // puff
+  col += vec3(1.0, 0.8, 0.6) * F.w * 0.08;
+  float bot = smoothstep(0.35, 0.95, e); // the bottom melts away
+  col = mix(col, vec3(0.95, 0.78, 0.66), bot);
+  float wisp = mix(1.0, smoothstep(-0.1 * s, 0.01 * s, pc0.y) * 0.8, uWisp);
+  return vec4(col, smoothstep(uWisp > 0.5 ? 0.5 : 0.42, 0.7, d) * (1.0 - bot) * 0.96 * wisp);
 }`;
 
+// transparent canvas over the CSS gradient: the only thing this pass draws is the soft cloud bank the bear sits on
 export const backdropFragment = /* glsl */ `
-uniform float uRingR;
-uniform float uLite;
-uniform float uPx;
 varying vec2 vUv;
 ${cloudCommon}
 
-vec3 skyCol(vec2 qb, float v, vec2 qw) {
-  vec3 col = mix(vec3(0.231, 0.110, 0.086), vec3(0.114, 0.078, 0.149), smoothstep(0.0, 0.22, v));
-  col = mix(col, vec3(0.078, 0.082, 0.169), smoothstep(0.22, 0.5, v));
-  col = mix(col, vec3(0.024, 0.035, 0.078), smoothstep(0.5, 1.0, v));
-  col += vec3(1.0, 0.518, 0.22) * exp(-length(qb * vec2(1.0, 2.4)) * 4.2) * 0.95; // amber glow behind the bear
-
-  // stars, only well above the town
-  float sm = smoothstep(0.28, 0.5, v);
-  if (sm > 0.0) {
-    vec2 sp = qw * 85.0;
-    vec2 id = floor(sp);
-    float h = hash(id);
-    if (h > 0.965) {
-      vec2 o = vec2(hash(id + 1.3), hash(id + 7.1)) - 0.5;
-      float d = length(fract(sp) - 0.5 - o * 0.6);
-      float tw = 0.55 + 0.45 * sin(uTime * (0.8 + h * 2.0) + h * 50.0);
-      col += vec3(1.0, 0.93, 0.85) * smoothstep(0.13, 0.0, d) * tw * sm * (h - 0.965) * 45.0;
-    }
-  }
-  // moon, inside the gate
-  float md = length(qb - vec2(0.17, 0.2) * uScale);
-  col += vec3(1.0, 0.722, 0.447) * exp(-md * 14.0) * 0.35;
-  col = mix(col, vec3(1.0, 0.886, 0.722), smoothstep(0.04, 0.036, md));
-  // the gate: a thin brass ring
-  float dr = abs(length(qb) - uRingR);
-  col += vec3(1.0, 0.66, 0.36) * (smoothstep(0.0028, 0.0, dr) * 0.85 + exp(-dr * 80.0) * 0.22);
-  return col;
-}
-
 void main() {
-  float v = vUv.y;
-  float vv = v - uShift;
-  vec2 qw = vec2((vUv.x - 0.5) * uAspect, v);
-  vec2 qb = vec2((vUv.x - uCx) * uAspect, v - 0.5 - uShift);
-  vec3 col = skyCol(qb, v, qw);
-  vec4 F = partField(qw);
-  int oct = uQ > 0.5 ? 4 : 3;
-
-  // far cloud bank (drifts right)
-  if (uLite < 0.5 && vv > 0.08 && vv < 0.26) {
-    vec2 p = vec2((qw.x - F.x * 0.6 - uTime * 0.004 * uAspect) * 3.2, (vv - F.y * 0.6) * 11.0);
-    float d = fbm(p, oct - 1) - F.z * 0.6;
-    float m = smoothstep(0.08, 0.14, vv) * smoothstep(0.26, 0.18, vv);
-    float edge = 1.0 - smoothstep(0.45, 0.75, d);
-    vec3 c = mix(vec3(0.353, 0.165, 0.188), vec3(0.784, 0.443, 0.29), edge * edge);
-    col = mix(col, c, smoothstep(0.4, 0.62, d) * 0.55 * m);
-  }
-
-  // town silhouette (static), a clock tower, flickering windows
-  if (v < 0.21) {
-    float cw = 0.035;
-    float ci = floor(qw.x / cw);
-    float fx = qw.x / cw - ci;
-    float h = hash(vec2(ci, 3.7));
-    float bh = 0.012 + h * 0.05;
-    float top = bh + step(0.8, hash(vec2(ci, 9.1))) * 0.012 * (1.0 - abs(fx - 0.5) * 2.0);
-    float m = (1.0 - smoothstep(top - uPx, top + uPx, v)) * 0.9;
-    float tx = abs(qw.x - (0.14 - 0.5) * uAspect);
-    float tower = (1.0 - smoothstep(0.17 - uPx, 0.17 + uPx, v)) * (1.0 - smoothstep(0.007 - uPx, 0.007 + uPx, tx));
-    float tr = (1.0 - smoothstep(0.0, uPx * 1.5, tx - 0.009 * (1.0 - (v - 0.17) / 0.025))) * step(0.17, v) * step(v, 0.195);
-    col = mix(col, vec3(0.071, 0.051, 0.09), m);
-    col = mix(col, vec3(0.059, 0.043, 0.086), max(tower, tr));
-    col += vec3(1.0, 0.694, 0.361) * (1.0 - smoothstep(0.0, 0.006, length(vec2(tx, v - 0.152)))) * 0.8 * (1.0 - tr); // clock face
-    if (v < bh - 0.002 && fx > 0.15 && fx < 0.85) {
-      float wx = (fx - 0.15) / 0.7 * 2.0;
-      float ry = v / bh * 3.0;
-      vec2 wid = vec2(ci * 2.0 + floor(wx), floor(ry));
-      float hw = hash(wid + 5.0);
-      float lit = step(hw, uAspect < 0.7 ? 0.05 : 0.07) * step(-0.6, sin(uTime * 0.15 + hw * 40.0 * 14.0));
-      if (lit > 0.0) {
-        float fc = fract(wx), fr = fract(ry);
-        float core = smoothstep(0.2, 0.26, fc) * smoothstep(0.8, 0.74, fc) * smoothstep(0.3, 0.36, fr) * smoothstep(0.75, 0.69, fr);
-        float halo = smoothstep(0.05, 0.3, fc) * smoothstep(0.95, 0.7, fc) * smoothstep(0.1, 0.4, fr) * smoothstep(0.95, 0.65, fr);
-        col += vec3(1.0, 0.694, 0.361) * (core + halo * 0.22) * m;
-      }
-    }
-  }
-
-  // mid cloud layer (drifts left), partly covers the town
-  if (vv > 0.1 && vv < 0.24) {
-    vec2 p = vec2((qw.x - F.x - uTime * -0.008 * uAspect) * 3.6, (vv - F.y) * 12.0);
-    float d = fbm(p + 4.0, oct) - F.z;
-    float m = smoothstep(0.1, 0.15, vv) * smoothstep(0.24, 0.2, vv);
-    float edge = (1.0 - smoothstep(0.5, 0.8, d)) * (0.5 + 0.5 * smoothstep(0.1, 0.24, vv)) + F.w * 0.12;
-    vec3 c = mix(vec3(0.29, 0.165, 0.29), vec3(1.0, 0.698, 0.478), edge);
-    c = mix(c, vec3(1.0, 0.914, 0.812), clamp(-F.z * 2.5, 0.0, 0.6));
-    col = mix(col, c, smoothstep(0.42, 0.62, d) * 0.8 * m);
-  }
-
-  // faint wisps up high
-  if (uLite < 0.5 && v > 0.62 && v < 0.8) {
-    vec2 p = vec2((qw.x - F.x * 0.8 - uTime * 0.003 * uAspect) * 2.2, (v - F.y * 0.8) * 7.0);
-    float d = fbm(p + 9.0, 3);
-    col += vec3(1.0, 0.788, 0.627) * smoothstep(0.5, 0.75, d) * 0.1 * smoothstep(0.62, 0.68, v) * smoothstep(0.8, 0.74, v);
-  }
-
-  // the seat cloud
-  vec2 pc = vec2(qb.x, v - uSeat);
-  if (abs(pc.x) < 0.84 * uScale && pc.y > -0.5 * uScale && pc.y < 0.2 * uScale) {
-    vec4 c = seatCloud(pc, F, 1.0, 0.0);
-    col = mix(col, c.rgb, c.a);
-  }
-
-  col *= 1.0 - 0.35 * pow(length((vUv - 0.5) * vec2(1.1, 1.3)), 2.2);
-  col += (hash(gl_FragCoord.xy + fract(uTime)) - 0.5) / 255.0;
-  gl_FragColor = vec4(col, 1.0);
+  vec2 qw = vec2((vUv.x - 0.5) * uAspect, vUv.y);
+  vec2 pc = vec2((vUv.x - uCx) * uAspect, vUv.y - uSeat);
+  if (abs(pc.x) >= 0.84 * uScale || pc.y <= -0.5 * uScale || pc.y >= 0.2 * uScale) discard;
+  vec4 c = seatCloud(pc, partField(qw), 1.0, 0.0);
+  gl_FragColor = vec4(c.rgb, c.a);
 }`;
 
 // thin band across the seat line, in front of the bear: the cloud fluffs over his cut line
@@ -266,9 +166,9 @@ void main() {
   vec3 v = normalize(cameraPosition - vWorld);
   vec3 L = normalize(vec3(-0.65, 0.6, 0.42));
   float t = smoothstep(0.2, 0.85, dot(n, L) * 0.5 + 0.5);
-  vec3 col = mix(vCol.rgb * vec3(0.36, 0.27, 0.38), vCol.rgb * 0.97, t);
+  vec3 col = mix(vCol.rgb * vec3(0.58, 0.4, 0.38), vCol.rgb * 0.97, t);
   col *= mix(0.78, 1.0, smoothstep(-0.7, 0.3, n.y)); // soft occlusion on undersides
-  col += vec3(1.0, 0.62, 0.32) * pow(1.0 - max(dot(n, v), 0.0), 2.6) * 0.42;
+  col += vec3(1.0, 0.62, 0.32) * pow(1.0 - max(dot(n, v), 0.0), 2.6) * 0.3;
   col += vec3(1.0, 0.55, 0.25) * max(-n.y, 0.0) * 0.2;
   col += vec3(1.0, 0.96, 0.9) * pow(max(dot(n, normalize(L + v)), 0.0), 70.0) * vCol.a * 1.1;
   float y = yy / uScale;

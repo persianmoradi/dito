@@ -1,13 +1,3 @@
-/** 0..1 progress of an element through the viewport: starts when its top reaches 75% of the viewport, ends when its bottom reaches 50%. */
-export function scrollProgress(top: number, height: number, vh: number) {
-  const p = (vh * 0.75 - top) / Math.max(1, height + vh * 0.25);
-  return Math.min(1, Math.max(0, p));
-}
-
-export const MILESTONES = [10, 50, 100] as const;
-/** Label for the BOOP stamp when the counter lands exactly on a milestone. */
-export const stampFor = (n: number) => ((MILESTONES as readonly number[]).includes(n) ? `×${n}` : null);
-
 /** Remove `[trick:x]` tags (and a half-typed one at the end while streaming); returns the clean text and the last complete tag id. */
 export function stripTrick(raw: string) {
   let trick: string | null = null;
@@ -49,28 +39,9 @@ export function slotAt(starts: readonly number[], hour: number) {
 }
 
 /** In-character replies while the chat key is missing: rotate, never hit the network. */
-export const NOKEY_LINES = [
+const NOKEY_LINES = [
   "Mmm, my voice isn’t connected yet. Wave at me instead?",
   "*yawn* I can’t answer yet. Try a trick!",
   "My words are still on the way. Poke my nose?",
 ] as const;
 export const noKeyLine = (n: number) => NOKEY_LINES[((n % NOKEY_LINES.length) + NOKEY_LINES.length) % NOKEY_LINES.length];
-
-/** Split a reply into words for the bubble; `*stage directions*` come back with em=true and without the asterisks (an unclosed one while streaming counts too). */
-export function splitWords(text: string) {
-  const out: { w: string; em: boolean }[] = [];
-  let em = false;
-  for (const tok of text.split(/\s+/)) {
-    if (!tok) continue;
-    const opens = tok.startsWith("*");
-    const closes = tok.length > 1 && tok.endsWith("*");
-    if (opens) em = true;
-    const w = tok.replace(/\*/g, "");
-    if (w) out.push({ w, em });
-    if (closes || (opens && tok.length > 1 && tok.lastIndexOf("*") > 0)) em = false;
-  }
-  return out;
-}
-
-/** How long the bubble stays after the last word: 4 s + 60 ms per char, capped at 14 s. */
-export const bubbleHold = (chars: number) => Math.min(14000, 4000 + 60 * chars);

@@ -1,50 +1,62 @@
-import { useEffect, useRef, useState } from "react";
-import { Canvas } from "@react-three/fiber";
-import { Hero3D } from "./Hero3D.tsx";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { useTrick } from "../tricks.ts";
 
-export function useMedia(query: string) {
-  const [match, setMatch] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const m = window.matchMedia(query);
-    const on = () => setMatch(m.matches);
-    m.addEventListener("change", on);
-    return () => m.removeEventListener("change", on);
-  }, [query]);
-  return match;
+const Scene = lazy(() => import("./Scene.tsx"));
+
+interface StageProps {
+  started: boolean;
+  reduced: boolean;
+  /** Dimmed backdrop (sleep). */
+  dim: boolean;
+  /** The experience may start (the intro is gone). */
+  ready: boolean;
+  onStart: () => void;
 }
 
-/** True while the tab is visible and the element is on screen. */
-function useActive(ref: React.RefObject<HTMLElement | null>) {
-  const [onScreen, setOnScreen] = useState(true);
+/** True while the tab is visible. */
+function useVisible() {
   const [visible, setVisible] = useState(() => !document.hidden);
   useEffect(() => {
-    const io = new IntersectionObserver(([e]) => setOnScreen(e.isIntersecting));
-    if (ref.current) io.observe(ref.current);
     const on = () => setVisible(!document.hidden);
     document.addEventListener("visibilitychange", on);
-    return () => {
-      io.disconnect();
-      document.removeEventListener("visibilitychange", on);
-    };
-  }, [ref]);
-  return onScreen && visible;
+    return () => document.removeEventListener("visibilitychange", on);
+  }, []);
+  return visible;
 }
 
-export function Stage() {
-  const ref = useRef<HTMLDivElement>(null);
-  const reducedMotion = useMedia("(prefers-reduced-motion: reduce)");
-  const active = useActive(ref);
+/** Three drifting z's by his head while Ditó sleeps; anchored on the --head-x/--head-y the 3D scene writes. */
+function Zzz() {
+  if (useTrick() !== "sleep") return null;
   return (
-    <div className="stage" aria-hidden="true" ref={ref}>
-      <Canvas
-        flat
-        dpr={[1, 1.5]}
-        frameloop={!active ? "never" : reducedMotion ? "demand" : "always"}
-        camera={{ position: [0, 1.03, 13.7], rotation: [0, 0, 0], fov: 30, near: 0.1, far: 2000 }}
-        gl={{ antialias: true, powerPreference: "high-performance" }}
-      >
-        <Hero3D reducedMotion={reducedMotion} />
-      </Canvas>
+    <div className="zzz" aria-hidden="true">
+      <span>z</span><span>z</span><span>z</span>
+    </div>
+  );
+}
+
+/** Warm gradient backdrop + the transparent bear canvas. Pre-start the whole stage is the start button. */
+export function Stage({ started, reduced, dim, ready, onStart }: StageProps) {
+  const visible = useVisible();
+  const idle = !started && ready;
+  return (
+    <div
+      className={`stage ${started ? "is-started" : ""}`}
+      role={idle ? "button" : undefined}
+      tabIndex={idle ? 0 : undefined}
+      aria-label={idle ? "Start with Ditó" : undefined}
+      onClick={idle ? onStart : undefined}
+      onKeyDown={idle ? (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onStart();
+        }
+      } : undefined}
+    >
+      <Suspense fallback={null}>
+        <Scene started={started} reduced={reduced} visible={visible} />
+      </Suspense>
+      <div className={`stage__dim ${dim ? "is-on" : ""}`} aria-hidden="true" />
+      <Zzz />
     </div>
   );
 }

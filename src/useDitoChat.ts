@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { bubbleHold, chatPayload, noKeyLine, speakable, stripTrick, type Msg } from "./lib.ts";
+import { chatPayload, noKeyLine, speakable, stripTrick, type Msg } from "./lib.ts";
 import { isTrick, moods, talk, TRICK_IDS, tricks } from "./tricks.ts";
 
 export const CHIPS = ["Tell me a story", "How was your day?", "Do a trick!", "Good night, Ditó"] as const;
-const GREETING = "Hi, I’m Ditó. Say something!";
 const NOKEY_GREETING = "Hi, I’m Ditó. My voice isn’t connected yet… *yawn*";
 const COPY = {
   rate: "Whoa, so many questions! Ditó needs a biscuit break. Try again in a minute.",
@@ -42,20 +41,22 @@ const isAbort = (e: unknown) => e instanceof DOMException && e.name === "AbortEr
 export type Phase = "idle" | "thinking" | "streaming";
 
 /** All of Ditó's talking: send/stream, memory, trick tags, mic, read-aloud. State is just the last reply; history lives in a ref. */
-export function useDitoChat() {
+export interface DitoChatOptions {
+  /** Sound pill is off: Ditó never speaks aloud (and stops mid-sentence when it flips). */
+  muted?: boolean;
+  /** The experience has started: hold-Space-to-talk is armed only then. */
+  active?: boolean;
+}
+
+export function useDitoChat({ muted = false, active = true }: DitoChatOptions = {}) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [reply, setReply] = useState("");
-  const [replyId, setReplyId] = useState(0); // bumps for every new reply: the bubble restarts its timer
-  const [hold, setHold] = useState(9000);
-  const [echo, setEcho] = useState("");
   const [input, setInput] = useState("");
   const [noKey, setNoKey] = useState(false);
   const [error, setError] = useState(false);
   const [listening, setListening] = useState(false);
-  const [speakOn, setSpeakOn] = useState(false);
+  const [turn, setTurn] = useState(0); // +1 per user turn (typed, spoken, or a mic error): the dialogue starts a new reply line
   const [speaking, setSpeaking] = useState(false);
-  const [typing, setTyping] = useState(false);
-  const [dim, setDim] = useState(false);
 
   const hist = useRef<Msg[]>([]);
   const abortRef = useRef<AbortController | null>(null);
@@ -65,12 +66,12 @@ export function useDitoChat() {
   const speechToken = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const noKeyRef = useRef(false);
-  const speakRef = useRef(false);
+  const mutedRef = useRef(muted);
+  const activeRef = useRef(active);
   const lastLine = useRef("");
-  const sentOnce = useRef(false);
   const noKeyN = useRef(0);
-  const timers = useRef<{ echo?: number; type?: number; dim?: number }>({});
-  speakRef.current = speakOn;
+  mutedRef.current = muted;
+  activeRef.current = active;
   noKeyRef.current = noKey;
 
   const stopSpeech = useCallback(() => {
@@ -99,29 +100,9 @@ export function useDitoChat() {
     });
   }, []);
 
-  /** Show a finished reply (replaces the bubble). */
-  const show = useCallback((text: string, holdMs: number) => {
-    clearInterval(timers.current.type);
-    setTyping(false);
-    setReply(text);
-    setHold(holdMs);
-    setReplyId((n) => n + 1);
-  }, []);
-
-  /** Typewriter at 28 ms/char for the lines that don't come from the network. */
-  const typeOut = useCallback((text: string, holdMs: number) => {
-    clearInterval(timers.current.type);
-    let i = 0;
-    setReply("");
-    setHold(holdMs);
-    setReplyId((n) => n + 1);
-    setTyping(true);
-    timers.current.type = window.setInterval(() => {
-      i++;
-      setReply(text.slice(0, i));
-      if (i >= text.length) (clearInterval(timers.current.type), setTyping(false));
-    }, 28);
-  }, []);
+  /** Show a finished reply (the dialogue types it in itself). */
+  const show = useCallback((text: string) => setReply(text), []);
+  const typeOut = show; // in-character lines that don't come from the network
 
   const flagNoKey = useCallback(() => {
     noKeyRef.current = true;
@@ -134,24 +115,16 @@ export function useDitoChat() {
     stopSpeech();
     recRef.current?.abort();
     abortRef.current?.abort(); // a new line replaces the one in flight
-    clearInterval(timers.current.type);
-    setTyping(false);
     lastLine.current = text;
-    sentOnce.current = true;
+    setTurn((n) => n + 1);
     setInput("");
     setError(false);
-    setEcho(text);
-    clearTimeout(timers.current.echo);
-    setDim(true);
-    clearTimeout(timers.current.dim);
-    timers.current.dim = window.setTimeout(() => setDim(false), 20_000);
     if (text === CHIPS[2]) tricks.play(TRICK_IDS[Math.floor(Math.random() * TRICK_IDS.length)]);
 
     if (noKeyRef.current) {
       // no network: a rotating in-character line; the chips still do their tricks
       if (text === CHIPS[3]) tricks.play("sleep");
-      timers.current.echo = window.setTimeout(() => setEcho(""), 3000);
-      typeOut(noKeyLine(noKeyN.current++), 14000);
+      typeOut(noKeyLine(noKeyN.current++));
       return;
     }
 
@@ -161,7 +134,6 @@ export function useDitoChat() {
     const payload = chatPayload([...hist.current, { role: "user", content: text }]);
     hist.current.push({ role: "user", content: text });
     setReply("");
-    setReplyId((n) => n + 1);
     setPhase("thinking");
     moods.set({ thinking: true }); // optimistic: the bear starts thinking this frame
     let raw$ = "";
@@ -169,7 +141,7 @@ export function useDitoChat() {
     const fail = (content: string) => {
       hist.current.push({ role: "assistant", content, error: true });
       setError(true);
-      show(content, 9000);
+      show(content);
     };
     try {
       const res = await fetch("/api/chat", {
@@ -183,7 +155,7 @@ export function useDitoChat() {
         if (res.status === 503 && err === "no_key") {
           hist.current.pop(); // the unanswered turn never happened
           flagNoKey();
-          typeOut(NOKEY_GREETING, 14000);
+          typeOut(NOKEY_GREETING);
         } else fail(res.status === 429 ? COPY.rate : COPY.generic);
         return;
       }
@@ -199,21 +171,20 @@ export function useDitoChat() {
           first = false;
           moods.set({ thinking: false });
           setPhase("streaming");
-          timers.current.echo = window.setTimeout(() => setEcho(""), 3000);
         }
         setReply(shown);
       }
       const { text: final, trick } = stripTrick(raw$ + dec.decode());
       if (!final) return fail(COPY.generic);
       hist.current.push({ role: "assistant", content: final });
-      show(final, bubbleHold(final.length));
+      show(final);
       if (trick && isTrick(trick)) tricks.play(trick); // cosmetic, whitelist-checked
-      if (speakRef.current) speak(final);
+      if (!mutedRef.current) speak(final);
     } catch (e) {
       if (id !== reqRef.current) return; // replaced by a newer line
       if (isAbort(e)) {
         const partial = stripTrick(raw$).text;
-        if (partial) (hist.current.push({ role: "assistant", content: partial }), show(partial, bubbleHold(partial.length)));
+        if (partial) (hist.current.push({ role: "assistant", content: partial }), show(partial));
         else hist.current.pop();
       } else fail(COPY.net);
     } finally {
@@ -242,7 +213,7 @@ export function useDitoChat() {
       if (parts[parts.length - 1]?.isFinal) finalRef.current = said;
     };
     rec.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") (setError(true), show(COPY.mic, 9000));
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") (setTurn((n) => n + 1), setError(true), show(COPY.mic));
     };
     rec.onend = () => {
       recRef.current = null;
@@ -272,17 +243,13 @@ export function useDitoChat() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // hold Space (input not focused, hero on screen): start after 180 ms, release sends
+  // hold Space (input not focused, experience started): start after 180 ms, release sends
   useEffect(() => {
     if (!SR) return;
-    let on = false;
     let started = false;
     let t = 0;
-    const hero = document.getElementById("top");
-    const io = new IntersectionObserver(([e]) => (on = e.isIntersecting), { threshold: 0.4 });
-    if (hero) io.observe(hero);
     const down = (e: KeyboardEvent) => {
-      if (e.code !== "Space" || !on || noKeyRef.current) return;
+      if (e.code !== "Space" || !activeRef.current || noKeyRef.current) return;
       if ((e.target as HTMLElement | null)?.closest("input,textarea,button,a,select,[contenteditable]")) return;
       e.preventDefault(); // Space is talk here, not page-scroll (incl. the first keydown and repeats)
       if (started || e.repeat) return;
@@ -297,74 +264,49 @@ export function useDitoChat() {
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     return () => {
-      io.disconnect();
       window.clearTimeout(t);
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
     };
   }, [startMic, stopMic]);
 
-  // the bear talks while text streams, types out, or speech plays
-  useEffect(() => {
-    talk.set(phase === "streaming" || typing || speaking);
-  }, [phase, typing, speaking]);
-  useEffect(() => moods.set({ speaking }), [speaking]); // the music ducks under his voice
+  // the dialogue owns talk/moods.speaking (it also covers the typed-in scripted lines); the music ducks under it
 
-  // probe once: is the voice connected? then greet (no-key: the lovely resting state)
+  // probe once: is the voice connected? (no key: in-character lines, mic hidden)
   useEffect(() => {
     const ctl = new AbortController();
-    let t = 0;
     fetch("/api/chat", { signal: ctl.signal })
       .then((r) => r.json() as Promise<{ ready?: boolean }>)
       .then((j) => j.ready !== false, () => true)
       .then((ready) => {
-        if (ctl.signal.aborted) return;
-        if (!ready) flagNoKey();
-        t = window.setTimeout(() => {
-          if (sentOnce.current) return;
-          if (ready) show(GREETING, 9000);
-          else typeOut(NOKEY_GREETING, 14000);
-        }, ready ? 1800 : 2400);
+        if (!ctl.signal.aborted && !ready) flagNoKey();
       });
-    return () => (ctl.abort(), clearTimeout(t));
-  }, [flagNoKey, show, typeOut]);
+    return () => ctl.abort();
+  }, [flagNoKey]);
 
-  // autofocus on desktop only; never pops a touch keyboard
+  // flipping the sound pill off silences him mid-sentence
   useEffect(() => {
-    if (window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus({ preventScroll: true });
-  }, []);
+    if (muted) stopSpeech();
+  }, [muted, stopSpeech]);
 
   useEffect(() => {
     const off = () => synth?.cancel();
     window.addEventListener("pagehide", off);
-    const tm = timers.current;
     return () => {
       window.removeEventListener("pagehide", off);
       abortRef.current?.abort();
       recRef.current?.abort();
       synth?.cancel();
-      clearInterval(tm.type);
-      clearTimeout(tm.echo);
-      clearTimeout(tm.dim);
       talk.set(false);
       moods.set({ thinking: false, listening: false, speaking: false });
     };
   }, []);
 
-  const toggleSpeak = useCallback(() => {
-    if (speakRef.current) stopSpeech();
-    setSpeakOn((v) => !v);
-  }, [stopSpeech]);
-
-  const askAgain = useCallback(() => {
-    setInput(lastLine.current);
-    inputRef.current?.focus();
-  }, []);
+  const retry = useCallback(() => void send(lastLine.current), [send]);
 
   return {
-    phase, reply, replyId, hold, echo, input, setInput, noKey, error, listening, speakOn, speaking, typing, dim,
-    done: phase === "idle" && !speaking && !typing,
-    send, toggleMic, startMic, stopMic, toggleSpeak, askAgain, inputRef,
+    phase, reply, turn, input, setInput, noKey, error, listening, speaking,
+    send, retry, toggleMic, startMic, stopMic, inputRef,
     stream: () => abortRef.current?.abort(),
   };
 }
